@@ -1,0 +1,10 @@
+^D:\CUDA\CUDA-GEMM-JOURNEY\CMAKE_GEMM\BUILD\CMAKEFILES\9F317923F98A4320E604E98A77AFDA1D\GENERATE.STAMP.RULE
+setlocal
+D:\CMAKE\bin\cmake.exe -SD:/cuda/cuda-gemm-journey/CMake_gemm -BD:/cuda/cuda-gemm-journey/CMake_gemm/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file D:/cuda/cuda-gemm-journey/CMake_gemm/build/cuda_gemm.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

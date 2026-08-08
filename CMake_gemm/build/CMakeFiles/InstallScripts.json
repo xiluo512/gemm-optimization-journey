@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"D:/cuda/cuda-gemm-journey/CMake_gemm/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

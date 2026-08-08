@@ -1,0 +1,10 @@
+^D:\CUDA\CUDA-GEMM-JOURNEY\CMAKE_GEMM\CMAKELISTS.TXT
+setlocal
+D:\CMAKE\bin\cmake.exe -SD:/cuda/cuda-gemm-journey/CMake_gemm -BD:/cuda/cuda-gemm-journey/CMake_gemm/build --check-stamp-file D:/cuda/cuda-gemm-journey/CMake_gemm/build/CMakeFiles/generate.stamp
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd
