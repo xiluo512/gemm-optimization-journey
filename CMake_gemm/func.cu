@@ -1,4 +1,5 @@
 #include "func.cuh"
+#include "kernel.cuh"
 
 bool verify(const float* C_ref, const float* C_test, int size, float eps){
     int mismatches = 0;
@@ -18,14 +19,6 @@ bool verify(const float* C_ref, const float* C_test, int size, float eps){
     return true;
 }
 
-void Timer::tick(){
-    start_ = Clock::now();
-}
-
-double Timer::tock(){
-    auto end = Clock::now();
-    return std::chrono::duration<double,std::milli>(end - start_).count();
-}
 
 void query_Device(){
     cudaDeviceProp prop;
@@ -37,7 +30,7 @@ void query_Device(){
     std::cout << "Shared memory per block:  " << prop.sharedMemPerBlock  / 1024<< "  KB\n\n";
 }
 
-void distribute_memory(float** d_A,float** d_B,float** d_C_naive,float** d_C_tiled,
+void distribute_memory(float** d_A,float** d_B,float** d_C_naive,float** d_C_tiled,float** d_C_cublas,
                         std::vector<float>& h_A,std::vector<float>& h_B,int M,int N,int K){
     size_t size_A = M * K * sizeof(float);
     size_t size_B = K * N * sizeof(float);
@@ -54,6 +47,7 @@ void distribute_memory(float** d_A,float** d_B,float** d_C_naive,float** d_C_til
     cudaMalloc(d_B,size_B);
     cudaMalloc(d_C_naive,size_C);
     cudaMalloc(d_C_tiled,size_C);
+    cudaMalloc(d_C_cublas,size_C);
     cudaCheckErrors("cudaMalloc failure! ");
 
     cudaMemcpy(*d_A,h_A.data(),size_A,cudaMemcpyHostToDevice);
@@ -61,40 +55,105 @@ void distribute_memory(float** d_A,float** d_B,float** d_C_naive,float** d_C_til
     cudaCheckErrors("cudaMemcoy failure! ");
 }
 
-void output_kernel_size(const dim3& grid,const dim3& block){
-    std::cout << "Launch config: grid(" << grid.x << "," << grid.y
-              << "), block(" << block.x << "," << block.y << ")\n";
-    std::cout << "Total threads: " << grid.x * grid.y * block.x * block.y << "\n\n";
-}
 
-void output_result(int M,int N,int K,int REPEAT,double naive_time,double tiled_time){
-    double ops = 2.0 * M * N * K;  
-
-    std::cout << "=== Results (avg of " << REPEAT << " runs) ===\n";
-    
-    std::cout << "[GPU naive]  " << naive_time << " ms  |  "
-              << ops / (naive_time * 1e6) << " GFLOPS\n";
-    std::cout << "[GPU tiled]  " << tiled_time << " ms  |  "
-              << ops / (tiled_time * 1e6) << " GFLOPS\n\n";
-
-    std::cout << "[Speedup] tiled vs naive: " << naive_time / tiled_time << "x\n";
-
-}
-
-void clear_device(float *d_A,float *d_B,float *d_C_naive,float *d_C_tiled){
+void clear_device(float *d_A,float *d_B,float *d_C_naive,float *d_C_tiled,float *d_C_cublas){
     cudaFree(d_A);
     cudaFree(d_B);
     cudaFree(d_C_naive);
     cudaFree(d_C_tiled);
+    cudaFree(d_C_cublas);
 }
 
-void gemm_cpu_ref(const float *A,const float *B,float *C,int M,int N,int K){
-    for(int i = 0;i < M;i++){
-        for(int j = 0;j < N;j++){
-            float sum = 0.0f;
-            for(int k = 0;k < K;k++)
-                sum += A[i * K + k] * B[k * N + j];
-            C[i * N + j] = sum;
+
+void Analysis(double naive_time,double tiled_time,int M,int N,int K,int tile_size){
+    std::cout << "\n === Memory Access Ananlysis ===\n";
+
+    int memoryClockRate = 0;
+    int memoryBusWidth = 0;
+    cudaDeviceGetAttribute(&memoryClockRate,cudaDevAttrMemoryClockRate,0);
+    cudaDeviceGetAttribute(&memoryBusWidth,cudaDevAttrGlobalMemoryBusWidth,0);
+    double bw = 2.0 * memoryClockRate * 1e3 * (memoryBusWidth / 8);
+
+    double bytes_per_elem_tiled = (2.0 * TILE_SIZE * TILE_SIZE * sizeof(float) * (K / TILE_SIZE)) / (TILE_SIZE * TILE_SIZE);
+
+    double bytes_naive = 2.0 * K * sizeof(float);
+    double bytes_tiled = 2.0 * (K / TILE_SIZE) * sizeof(float);
+    double reduction = bytes_naive / bytes_tiled;
+
+    std::cout << "Global memory reads per output element:\n";
+    std::cout << "  Naive: " << bytes_naive << " bytes  (2K floats)\n";
+    std::cout << "  Tiled: " << bytes_tiled << " bytes  (2K/16 floats)\n";
+    std::cout << "  Reduction: " << reduction << "x\n";
+
+    double total_bytes_naive = bytes_naive * M * N;
+    double total_bytes_tiled = bytes_tiled * M * N;
+    double achieved_bw_naive = total_bytes_naive / (naive_time * 1e-3) / 1e9;   // GB/s
+    double achieved_bw_tiled = total_bytes_tiled / (tiled_time * 1e-3) / 1e9;
+
+    std::cout << "\nAchieved memory bandwidth:\n";
+    std::cout << "  Naive: " << achieved_bw_naive << " GB/s  ("
+              << 100.0 * achieved_bw_naive / (bw / 1e9) << "% of peak)\n";
+    std::cout << "  Tiled: " << achieved_bw_tiled << " GB/s  ("
+              << 100.0 * achieved_bw_tiled / (bw / 1e9) << "% of peak)\n";
+    std::cout << "  Peak:  " << bw / 1e9 << " GB/s\n";
+}
+
+double cudaBLAS(int REPEAT,int M,int N,int K,float *d_A,float *d_B,float* d_C_cublas,std::vector<float>& h_C_cublas){
+    cublasHandle_t handle;
+    cublasCreate(&handle);
+
+    float alpha = 1.0f,beta = 0.0f;
+    cudaEvent_t start,end;
+    cudaEventCreate(&start);
+    cudaEventCreate(&end);
+    cublasSgemm(handle,CUBLAS_OP_N,CUBLAS_OP_N,N,M,K,&alpha,d_B,N,d_A,K,&beta,d_C_cublas,N);
+    cudaDeviceSynchronize();
+
+    cudaEventRecord(start,0);
+    for(int i = 0;i < REPEAT;i++)
+        cublasSgemm(handle,CUBLAS_OP_N,CUBLAS_OP_N,N,M,K,&alpha,d_B,N,d_A,K,&beta,d_C_cublas,N);
+    cudaEventRecord(end,0);
+    cudaEventSynchronize(end);
+
+    float elapsed_ms;
+    cudaEventElapsedTime(&elapsed_ms,start,end);
+    cudaMemcpy(h_C_cublas.data(),d_C_cublas,M * N * sizeof(float),cudaMemcpyDeviceToHost);
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+    cublasDestroy(handle);
+    return elapsed_ms / REPEAT;
+}
+
+double Event_clock(KernelType type,dim3 grid,dim3 block,int REPEAT,
+    const float* __restrict__ d_A,const float* __restrict__ d_B,float* __restrict__ d_C,int M,int N,int K){
+    cudaEvent_t start,end;
+    cudaEventCreate(&start);
+    cudaEventCreate(&end);
+    
+    auto launch = [&](){
+        switch(type){
+            case K_NAIVE:
+                gemm_gpu_naive<<<grid,block>>>(d_A,d_B,d_C,M,N,K);
+                break;
+            case K_TILED:
+                gemm_gpu_tiled<<<grid,block>>>(d_A,d_B,d_C,M,N,K);
+                break;
         }
-    }
+    };
+
+    launch();
+    cudaDeviceSynchronize();
+    cudaCheckErrors("Kernel launch failure ! ");
+
+    cudaEventRecord(start,0);
+    for(int i = 0;i < REPEAT;i++)
+        launch();
+    cudaEventRecord(end,0);
+    cudaEventSynchronize(end);
+    float elapsed_ms;
+    cudaEventElapsedTime(&elapsed_ms,start,end);
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+
+    return elapsed_ms / REPEAT;
 }

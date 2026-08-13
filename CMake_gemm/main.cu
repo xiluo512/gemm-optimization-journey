@@ -1,11 +1,12 @@
 #include "func.cuh"
+#include "output.cuh"
 #include "kernel.cuh"
 #include<iostream>
 #include<vector>
 
 
 int main(){
-    const int M = 1024,N = 1024,K = 512;
+    const int M = 4096,N = 4096,K = 4096;
     const int REPEAT = 10;
 
     std::cout << "=== GEMM: Naive vs Shared Memory Tiling ===\n";
@@ -14,44 +15,34 @@ int main(){
     query_Device();
     
     std::vector<float> h_A(M * K),h_B(K * N);
-    std::vector<float> h_C_cpu(M * N),h_C_naive(M * N),h_C_tiled(M * N);
+    std::vector<float> h_C_cublas(M * N),h_C_naive(M * N),h_C_tiled(M * N);
 
-    float *d_A,*d_B,*d_C_naive,*d_C_tiled;
-    distribute_memory(&d_A,&d_B,&d_C_naive,&d_C_tiled,h_A,h_B,M,N,K);
+    float *d_A,*d_B,*d_C_naive,*d_C_tiled,*d_C_cublas;
+    distribute_memory(&d_A,&d_B,&d_C_naive,&d_C_tiled,&d_C_cublas,h_A,h_B,M,N,K);
 
-    dim3 block(TILE_SIZE,TILE_SIZE);
-    dim3 grid((N + TILE_SIZE - 1) / TILE_SIZE,
-              (M + TILE_SIZE - 1) / TILE_SIZE);
+    dim3 block(16,16);
+    dim3 grid((N + block.x - 1) / block.x,
+              (M + block.y - 1) / block.y);
     output_kernel_size(grid,block);
 
-    gemm_gpu_naive<<<grid,block>>>(d_A,d_B,d_C_naive,M,N,K);
-    cudaDeviceSynchronize();
-    cudaCheckErrors("Naive_Kernel start failure ! ");
-
-    Timer kernel_timer;
-    kernel_timer.tick();
-    for(int r = 0;r < REPEAT;r++)
-        gemm_gpu_naive<<<grid,block>>>(d_A,d_B,d_C_naive,M,N,K);
-    cudaDeviceSynchronize();
-    double naive_time = kernel_timer.tock() / REPEAT;
+    
+    double naive_time = Event_clock(K_NAIVE,grid,block,REPEAT,d_A,d_B,d_C_naive,M,N,K);
     cudaMemcpy(h_C_naive.data(),d_C_naive,M * N * sizeof(float),cudaMemcpyDeviceToHost);
 
-    gemm_gpu_tiled<<<grid,block>>>(d_A,d_B,d_C_tiled,M,N,K);
-    cudaDeviceSynchronize();
-    cudaCheckErrors("Tiled_Kernel start failure !");
-
-    kernel_timer.tick();
-    for(int r = 0;r < REPEAT;r++)
-        gemm_gpu_tiled<<<grid,block>>>(d_A,d_B,d_C_tiled,M,N,K);
-    cudaDeviceSynchronize();
-    double tiled_time = kernel_timer.tock() / REPEAT;
+    double tiled_time = Event_clock(K_TILED,grid,block,REPEAT,d_A,d_B,d_C_tiled,M,N,K);
     cudaMemcpy(h_C_tiled.data(),d_C_tiled,M * N * sizeof(float),cudaMemcpyDeviceToHost);
 
-    output_result(M,N,K,REPEAT,naive_time,tiled_time);
+    double cublas_time = cudaBLAS (REPEAT,M,N,K,d_A,d_B,d_C_cublas,h_C_cublas);
+
+    std::cout << "[Verify naive vs cublas] \n";
+    verify(h_C_naive.data(),h_C_cublas.data(),M * N,1e-3f) ? std::cout << "PASS\n" : std::cout << "FALL\n";
+    std::cout << "[Verify tiled vs cublas] \n";
+    verify(h_C_tiled.data(),h_C_cublas.data(),M * N,1e-3f) ? std::cout << "PASS\n" : std::cout << "FALL\n";
     
-    gemm_cpu_ref(h_A.data(),h_B.data(),h_C_cpu.data(),M,N,K);
-    std::cout << "[Verify] naive: " << (verify(h_C_cpu.data(),h_C_naive.data(),M*N) ? "PASS":"FALL")
-                << " , tiled: " << (verify(h_C_cpu.data(),h_C_tiled.data(),M*N) ? "PASS":"FALL") << "\n";
-    clear_device(d_A,d_B,d_C_naive,d_C_tiled);
+    output_result(cublas_time,M,N,K,REPEAT,naive_time,tiled_time);
+    
+    Analysis(naive_time,tiled_time,M,N,K,TILE_SIZE);
+
+    clear_device(d_A,d_B,d_C_naive,d_C_tiled,d_C_cublas);
     return 0;
 }

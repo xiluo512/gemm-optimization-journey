@@ -10,6 +10,9 @@
     <CudaCompile Include="..\kernel.cu">
       <Filter>Source Files</Filter>
     </CudaCompile>
+    <CudaCompile Include="..\output.cu">
+      <Filter>Source Files</Filter>
+    </CudaCompile>
   </ItemGroup>
   <ItemGroup>
     <CustomBuild Include="D:\cuda\cuda-gemm-journey\CMake_gemm\CMakeLists.txt" />
